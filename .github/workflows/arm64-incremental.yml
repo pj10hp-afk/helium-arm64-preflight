@@ -1,0 +1,115 @@
+name: Helium arm64 incremental
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 355
+    defaults:
+      run:
+        shell: bash
+    env:
+      HELIUM_ROOT: /Users/runner/work/helium-macos/helium-macos
+      PATCH_SHA: b8519c778740bb64523cb9ef2fdbe1faaa1e8aa65708eb1b44043ea4bf35b28e
+      DEVELOPER_DIR: /Applications/Xcode_26.app/Contents/Developer
+    steps:
+      - name: Restore the official arm64 checkpoint
+        env:
+          HELIUM_ARTIFACT_TOKEN: ${{ secrets.HELIUM_ARTIFACT_TOKEN }}
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          test -n "$HELIUM_ARTIFACT_TOKEN"
+          df -h "$RUNNER_TEMP"
+          test -d /Applications/Xcode_26.5.app/Contents/Developer
+          if ! test -e /Applications/Xcode_26.app; then
+            sudo ln -s /Applications/Xcode_26.5.app /Applications/Xcode_26.app
+          fi
+          xcodebuild -version
+          xcrun --show-sdk-version
+          mkdir -p "$HELIUM_ROOT/build"
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 --max-time 1500 \
+            -H "Authorization: Bearer $HELIUM_ARTIFACT_TOKEN" \
+            https://api.github.com/repos/imputnet/helium-macos/actions/artifacts/16347057752/zip \
+            -o helium-checkpoint.zip
+          unset HELIUM_ARTIFACT_TOKEN
+          tar -xOf helium-checkpoint.zip build_src.tar.zst > build_src.tar.zst
+          rm helium-checkpoint.zip
+          printf '%s  %s\n' fd22e581eb2e73d85c4a1c6412bd21f4e3b4849514c37d7d8054703c1c813aa2 build_src.tar.zst \
+            | shasum -a 256 -c -
+          zstd -dc build_src.tar.zst | tar -xpf - -C "$HELIUM_ROOT/build"
+          rm build_src.tar.zst
+          df -h "$HELIUM_ROOT"
+      - name: Patch and rebuild the browser with one job
+        run: |
+          set -euo pipefail
+          cd "$HELIUM_ROOT/build/src"
+          test -f out/Default/build.ninja
+          test -x third_party/siso/cipd/siso
+          test "$(sed -n 's/^target_cpu[[:space:]]*=[[:space:]]*//p' out/Default/args.gn | tail -1)" = '"arm64"'
+          if grep -Eq '^use_remoteexec[[:space:]]*=[[:space:]]*true' out/Default/args.gn; then
+            echo 'The checkpoint requires remote execution.'
+            exit 1
+          fi
+          curl -fsSL "https://raw.githubusercontent.com/$GITHUB_REPOSITORY/$GITHUB_SHA/salto-emerald-prefix.patch" \
+            -o "$RUNNER_TEMP/salto-emerald-prefix.patch"
+          printf '%s  %s\n' "$PATCH_SHA" "$RUNNER_TEMP/salto-emerald-prefix.patch" | shasum -a 256 -c -
+          export GIT_CEILING_DIRECTORIES="$(dirname "$PWD")"
+          git apply --check "$RUNNER_TEMP/salto-emerald-prefix.patch"
+          git apply "$RUNNER_TEMP/salto-emerald-prefix.patch"
+          git apply --reverse --check "$RUNNER_TEMP/salto-emerald-prefix.patch"
+          if command -v python3.13 >/dev/null; then
+            python=python3.13
+          else
+            python=python3
+          fi
+          "$python" --version
+          export SISO_PATH="$PWD/third_party/siso/cipd/siso"
+          unset SISO_REAPI_ADDRESS SISO_REAPI_INSTANCE
+          export RBE_remote_disabled=true
+          "$python" third_party/depot_tools/autoninja.py -C out/Default -j 1 chrome
+      - name: Sign and smoke-test the standalone app
+        run: |
+          set -euo pipefail
+          app="$HELIUM_ROOT/build/src/out/Default/Helium.app"
+          bundle="$RUNNER_TEMP/Helium Salto 2 Test"
+          mkdir -p "$bundle"
+          ditto "$app" "$bundle/Helium Salto 2 Test.app"
+          app="$bundle/Helium Salto 2 Test.app"
+          xattr -cr "$app"
+          file "$app/Contents/MacOS/Helium" | grep arm64
+          codesign --force --deep --sign - "$app"
+          codesign --verify --deep --strict "$app"
+          probe_profile="$(mktemp -d "$RUNNER_TEMP/helium-smoke.XXXXXX")"
+          "$app/Contents/MacOS/Helium" --headless --disable-gpu --no-first-run \
+            --disable-background-networking --use-mock-keychain "--user-data-dir=$probe_profile" \
+            --dump-dom 'data:text/html,<p>salto-smoke-test</p>' | grep salto-smoke-test
+          cat > "$bundle/Abrir Helium de pruebas.command" <<'LAUNCHER'
+          #!/bin/bash
+          set -euo pipefail
+          base="$(cd "$(dirname "$0")" && pwd)"
+          profile="$HOME/Library/Application Support/Helium Salto 2 Test"
+          exec "$base/Helium Salto 2 Test.app/Contents/MacOS/Helium" \
+            "--user-data-dir=$profile" --use-mock-keychain --no-first-run
+          LAUNCHER
+          chmod +x "$bundle/Abrir Helium de pruebas.command"
+          ditto -c -k --sequesterRsrc --keepParent "$bundle" "$RUNNER_TEMP/helium-salto-0.23.1.1-arm64.zip"
+          cd "$RUNNER_TEMP"
+          shasum -a 256 helium-salto-0.23.1.1-arm64.zip > helium-salto-0.23.1.1-arm64.zip.sha256
+      - name: Publish the test download on GitHub
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release create "helium-salto-0.23.1.1-arm64-$GITHUB_RUN_ID" \
+            "$RUNNER_TEMP/helium-salto-0.23.1.1-arm64.zip" \
+            "$RUNNER_TEMP/helium-salto-0.23.1.1-arm64.zip.sha256" \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease \
+            --title 'Helium 0.23.1.1 arm64 — Salto 2' \
+            --notes 'Compilación de pruebas con firma ad hoc. Usa «Abrir Helium de pruebas.command» para abrir un perfil independiente. Fuentes: https://github.com/imputnet/helium-macos/tree/ff17952636a4793b42732fd81344867dd912bc52 y https://github.com/imputnet/helium/tree/42bc6558925c5c9a07b01437bbdd6c7e577680b2. El parche está en la etiqueta de esta versión.'
