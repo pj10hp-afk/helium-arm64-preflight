@@ -1,0 +1,33 @@
+name: Helium arm64 preflight
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  diagnose:
+    runs-on: macos-26
+    timeout-minutes: 5
+    steps:
+      - name: Measure runner resources
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          sw_vers
+          sysctl hw.memsize hw.ncpu
+          vm_stat
+          df -k "$RUNNER_TEMP"
+          printf "ImageOS=%s ImageVersion=%s\n" "${ImageOS:-unknown}" "${ImageVersion:-unknown}"
+          xcodebuild -version
+          if test -d /Applications/Xcode_26.5.app; then
+            DEVELOPER_DIR=/Applications/Xcode_26.5.app/Contents/Developer xcodebuild -version
+            DEVELOPER_DIR=/Applications/Xcode_26.5.app/Contents/Developer xcrun --show-sdk-version
+          else
+            echo 'Xcode 26.5 is unavailable'
+          fi
+          for tool in clang ld make ninja zstd python3 tar gn siso autoninja; do
+            printf '%s: ' "$tool"
+            command -v "$tool" || true
+          done
