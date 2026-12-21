@@ -9,7 +9,7 @@ permissions:
 jobs:
   build:
     runs-on: macos-26
-    timeout-minutes: 45
+    timeout-minutes: 55
     defaults:
       run:
         shell: bash
@@ -96,7 +96,8 @@ jobs:
             tail -12 "$diagnostics/console.log"
             if [[ -s "$diagnostics/siso_explain" ]]; then
               printf '\nFirst dependency explanations:\n'
-              sed -n '1,55p' "$diagnostics/siso_explain"
+              sed -n '1,65p' "$diagnostics/siso_explain"
+              printf 'Explanation lines: '; wc -l < "$diagnostics/siso_explain"
             fi
             for name in .siso_fs_state .siso_deps .ninja_log .ninja_deps; do
               if [[ -f "$state/$name" ]] && ! cmp -s "$state/$name" "out/Default/$name"; then
@@ -105,6 +106,24 @@ jobs:
             done
             return "$status"
           }
+
+          # Refresh only the plan; leave restored binaries and dependency state intact.
+          official_python="/Users/runner/hostedtoolcache/Python/3.13.17/arm64/bin"
+          if [[ -x "$official_python/python3" ]]; then
+            export PATH="$official_python:$PATH"
+            python="$official_python/python3"
+          fi
+          printf '\nGN manifest and SDK before regeneration:\n'
+          sdk_header=out/Default/sdk/xcode_links/MacOSX26.5.sdk/usr/include/c++/v1/__chrono
+          stat -L -f '%m %N' out/Default/build.ninja.stamp "$sdk_header"
+          shasum -a 256 out/Default/args.gn out/Default/build.ninja
+          (
+            cd out/Default
+            ../../buildtools/mac/gn --root=../.. -q --fail-on-unused-args --regeneration gen .
+          )
+          printf '\nGN manifest and SDK after regeneration:\n'
+          stat -L -f '%m %N' out/Default/build.ninja.stamp "$sdk_header"
+          shasum -a 256 out/Default/args.gn out/Default/build.ninja
 
           baseline_status=0
           dry_run baseline || baseline_status=$?
