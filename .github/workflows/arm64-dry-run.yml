@@ -1,0 +1,118 @@
+name: Helium arm64 dependency dry-run
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    env:
+      HELIUM_ROOT: /Users/runner/work/helium-macos/helium-macos
+      PATCH_SHA: b8519c778740bb64523cb9ef2fdbe1faaa1e8aa65708eb1b44043ea4bf35b28e
+      DEVELOPER_DIR: /Applications/Xcode_26.app/Contents/Developer
+    steps:
+      - name: Restore the official arm64 checkpoint
+        env:
+          HELIUM_ARTIFACT_TOKEN: ${{ secrets.HELIUM_ARTIFACT_TOKEN }}
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          test -n "$HELIUM_ARTIFACT_TOKEN"
+          df -h "$RUNNER_TEMP"
+          test -d /Applications/Xcode_26.5.app/Contents/Developer
+          if ! test -e /Applications/Xcode_26.app; then
+            sudo ln -s /Applications/Xcode_26.5.app /Applications/Xcode_26.app
+          fi
+          xcodebuild -version
+          xcrun --show-sdk-version
+          mkdir -p "$HELIUM_ROOT/build"
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 --max-time 1500 \
+            -H "Authorization: Bearer $HELIUM_ARTIFACT_TOKEN" \
+            https://api.github.com/repos/imputnet/helium-macos/actions/artifacts/16347057752/zip \
+            -o helium-checkpoint.zip
+          unset HELIUM_ARTIFACT_TOKEN
+          tar -xOf helium-checkpoint.zip build_src.tar.zst > build_src.tar.zst
+          rm helium-checkpoint.zip
+          printf '%s  %s\n' fd22e581eb2e73d85c4a1c6412bd21f4e3b4849514c37d7d8054703c1c813aa2 build_src.tar.zst \
+            | shasum -a 256 -c -
+          zstd -dc build_src.tar.zst | tar -xpf - -C "$HELIUM_ROOT/build"
+          rm build_src.tar.zst
+          df -h "$HELIUM_ROOT"
+      - name: Inspect the restored build graph without executing it
+        run: |
+          set -euo pipefail
+          cd "$HELIUM_ROOT/build/src"
+          export GIT_CEILING_DIRECTORIES="$(dirname "$PWD")"
+          export SISO_PATH="$PWD/third_party/siso/cipd/siso"
+          export RBE_remote_disabled=true
+          unset SISO_REAPI_ADDRESS SISO_REAPI_INSTANCE
+          test -x "$SISO_PATH"
+          python=python3
+          if command -v python3.13 >/dev/null; then python=python3.13; fi
+          command -v "$python"
+          "$python" --version
+          xcrun --show-sdk-path
+          third_party/llvm-build/Release+Asserts/bin/clang --version
+          "$SISO_PATH" version || true
+
+          python3 - <<'PYTHON'
+          import pathlib
+          d = pathlib.Path("out/Default")
+          for path in [d / n for n in ("args.gn", "build.ninja", ".ninja_log", ".ninja_deps", ".siso_deps", ".siso_fs_state")]:
+              if path.is_file():
+                  stats = path.stat()
+                  print(f"{path}: {stats.st_size:,} bytes; mtime_ns={stats.st_mtime_ns}")
+              else:
+                  print(f"{path}: MISSING")
+          for suffix in ("*.o", "*.a", "*.rlib"):
+              print(f"{suffix}: {sum(1 for path in (d / 'obj').rglob(suffix) if path.is_file()):,} existing files")
+          PYTHON
+
+          printf 'Saved build arguments relevant to cache reuse:\n'
+          grep -E '^(target_cpu|use_siso|use_remoteexec|is_official_build|use_thin_lto|mac_sdk|pgo_data_path|cc_wrapper)' out/Default/args.gn || true
+          state="$RUNNER_TEMP/restored-state"
+          mkdir "$state"
+          for name in .siso_fs_state .siso_deps .ninja_log .ninja_deps; do
+            if [[ -f "out/Default/$name" ]]; then cp -p "out/Default/$name" "$state/$name"; fi
+          done
+
+          dry_run() {
+            local label="$1" status=0
+            local diagnostics="$RUNNER_TEMP/$label"
+            mkdir "$diagnostics"
+            "$python" third_party/depot_tools/autoninja.py -C out/Default \
+              -n -d explain -log_dir "$diagnostics" -j 1 chrome \
+              > "$diagnostics/console.log" 2>&1 || status=$?
+            printf '\n%s (exit %s)\n' "$label" "$status"
+            head -35 "$diagnostics/console.log"
+            tail -12 "$diagnostics/console.log"
+            if [[ -s "$diagnostics/siso_explain" ]]; then
+              printf '\nFirst dependency explanations:\n'
+              sed -n '1,55p' "$diagnostics/siso_explain"
+            fi
+            for name in .siso_fs_state .siso_deps .ninja_log .ninja_deps; do
+              if [[ -f "$state/$name" ]] && ! cmp -s "$state/$name" "out/Default/$name"; then
+                cp -p "$state/$name" "out/Default/$name"
+              fi
+            done
+            return "$status"
+          }
+
+          baseline_status=0
+          dry_run baseline || baseline_status=$?
+          curl -fsSL "https://raw.githubusercontent.com/$GITHUB_REPOSITORY/$GITHUB_SHA/salto-emerald-prefix.patch" \
+            -o "$RUNNER_TEMP/salto-emerald-prefix.patch"
+          printf '%s  %s\n' "$PATCH_SHA" "$RUNNER_TEMP/salto-emerald-prefix.patch" | shasum -a 256 -c -
+          git apply --check "$RUNNER_TEMP/salto-emerald-prefix.patch"
+          git apply "$RUNNER_TEMP/salto-emerald-prefix.patch"
+          patched_status=0
+          dry_run patched || patched_status=$?
+          test "$baseline_status" = 0 && test "$patched_status" = 0
