@@ -1,0 +1,69 @@
+diff --git a/chrome/browser/ui/views/tabs/tab.cc b/chrome/browser/ui/views/tabs/tab.cc
+index 4351173..94bca0b 100644
+--- a/chrome/browser/ui/views/tabs/tab.cc
++++ b/chrome/browser/ui/views/tabs/tab.cc
+@@ -64,4 +64,5 @@
+ #include "components/tabs/public/tab_group.h"
+ #include "components/tabs/public/tab_interface.h"
++#include "third_party/skia/include/core/SkColor.h"
+ #include "third_party/skia/include/core/SkPath.h"
+ #include "ui/accessibility/ax_enums.mojom.h"
+@@ -79,4 +80,6 @@
+ #include "ui/gfx/geometry/skia_conversions.h"
+ #include "ui/gfx/paint_vector_icon.h"
++#include "ui/gfx/range/range.h"
++#include "ui/gfx/render_text.h"
+ #include "ui/views/accessibility/view_accessibility.h"
+ #include "ui/views/border.h"
+@@ -108,4 +111,22 @@ using base::UserMetricsAction;
+ namespace {
+
++class HorizontalTabTitle : public TabTitle {
++ private:
++  void ApplyTextColorOverrides(gfx::RenderText& render_text) const override {
++    const std::u16string_view title = render_text.text();
++    const size_t digits = title.find_first_not_of(u"0123456789");
++    if (digits == 0 || digits == std::u16string_view::npos) {
++      return;
++    }
++
++    // Salto 2 marks its numeric prefix with U+2063 after the separator.
++    const std::u16string_view suffix = title.substr(digits);
++    if (suffix.starts_with(u"\u00B7 \u2063") ||
++        suffix.starts_with(u" \u00B7 \u2063")) {
++      render_text.ApplyColor(SkColorSetRGB(0, 230, 118), gfx::Range(0, digits));
++    }
++  }
++};
++
+ // When a non-pinned tab becomes a pinned tab the width of the tab animates. If
+ // the width of a pinned tab is at least kPinnedTabExtraWidthToRenderAsNormal
+@@ -350,5 +371,5 @@ Tab::Tab(tabs::TabHandle handle, TabSlotController* controller)
+                             ? std::make_unique<GlowHoverController>(this)
+                             : nullptr),
+-      title_(new TabTitle()),
++      title_(new HorizontalTabTitle()),
+       title_animation_(this) {
+   CHECK(controller, base::NotFatalUntil::M162);
+diff --git a/ui/views/controls/label.cc b/ui/views/controls/label.cc
+index 9b169bd..6883e26 100644
+--- a/ui/views/controls/label.cc
++++ b/ui/views/controls/label.cc
+@@ -1546,4 +1546,5 @@ void Label::ApplyTextColors() const {
+
+   display_text_->SetColor(GetEnabledColor());
++  ApplyTextColorOverrides(*display_text_);
+   display_text_->set_selection_color(actual_selection_text_color_);
+   display_text_->set_selection_background_focused_color(
+diff --git a/ui/views/controls/label.h b/ui/views/controls/label.h
+index dc9c713..a50cccb 100644
+--- a/ui/views/controls/label.h
++++ b/ui/views/controls/label.h
+@@ -381,4 +381,7 @@ class VIEWS_EXPORT Label : public View,
+   virtual std::unique_ptr<gfx::RenderText> CreateRenderText() const;
+
++  // Applies per-range colors after setting the label's foreground color.
++  virtual void ApplyTextColorOverrides(gfx::RenderText&) const {}
++
+   // Returns the preferred size and position of the text in local coordinates,
+   // which may exceed the local bounds of the label.
